@@ -77,6 +77,7 @@ Bot 启动时会自动注册 Telegram 菜单按钮和命令。命令：`/start` 
 
 - 只有 `ADMIN_IDS` 中的 Telegram 用户能操作 Bot；未授权用户会被拒绝。
 - 服务只发起出站长轮询（`getUpdates`），**不监听端口**，无需放行防火墙。
+- 若运行日志仍显示网络连接失败，日志会附带 DNS、TLS 或超时原因；请检查服务器到 Telegram 的出站 HTTPS 连接。
 - 在 Telegram 里输入的 Bot Token、API Hash、两步验证密码会留在对话记录中，建议使用后删除对应消息（Bot 会自动尝试删除收到的 Token 消息）。
 - Bot API 不提供按频道读取完整历史的接口；历史功能向 Telegram 提交指定 ID 范围，不会绕过受保护内容（`noforwards`）的限制。
 - 实时任务会保存已接收更新和各目标进度；若进程恰好在 Telegram 成功处理请求后、写入本地进度前退出，重启后可能重复发送该批次。
