@@ -544,7 +544,7 @@ def manage_profile(fields):
         if action == "cancel":
             LOGIN_FLOW = None
             return "已取消登录。"
-        if action not in {"request", "verify", "password"}:
+        if action not in {"request", "resend", "verify", "password"}:
             raise ValueError("无法识别的操作。")
         try:
             return asyncio.run(telegram_login(action, fields))
@@ -578,19 +578,21 @@ async def telegram_login(action, fields):
         if not flow or flow["expires"] < time.monotonic():
             LOGIN_FLOW = None
             raise ValueError("登录请求已过期，请重新发送验证码。")
-        if action != flow["step"]:
+        if action != "resend" and action != flow["step"]:
             raise ValueError("请完成当前登录步骤。")
     client = TelegramClient(StringSession(flow["session"]), flow["id"], flow["hash"],
                             timeout=20, connection_retries=5, request_retries=5,
                             retry_delay=1, flood_sleep_threshold=0)
     try:
         await client.connect()
-        if action == "request":
+        if action in {"request", "resend"}:
             code = await client.send_code_request(flow["phone"])
-            flow.update(code_hash=code.phone_code_hash, session=client.session.save(), step="verify")
+            flow.update(code_hash=code.phone_code_hash, session=client.session.save(),
+                        step="verify", expires=time.monotonic() + 300)
             LOGIN_FLOW = flow
             region_name = {"CA": "加拿大", "US": "美国"}.get(flow["phone_region"], flow["phone_region"])
-            return f"已向识别为{region_name}的手机号请求验证码，请查看 Telegram 登录消息。"
+            prefix = "已重新" if action == "resend" else "已"
+            return f"{prefix}向识别为{region_name}的手机号请求验证码，请使用最新收到的验证码。"
         if action == "verify":
             code = fields.get("code", "").strip()
             if not re.fullmatch(r"[0-9]{4,10}", code):
@@ -600,6 +602,10 @@ async def telegram_login(action, fields):
             except errors.SessionPasswordNeededError:
                 flow.update(session=client.session.save(), step="password")
                 return "该账号启用了两步验证，请输入两步验证密码。"
+            except errors.PhoneCodeExpiredError:
+                raise ValueError("验证码已过期。请发送“重发”获取新验证码，再输入最新收到的验证码。") from None
+            except errors.PhoneCodeInvalidError:
+                raise ValueError("验证码不正确。请重新输入，或发送“重发”获取新验证码。") from None
         else:
             password = fields.get("password", "")
             if not password:
@@ -949,10 +955,21 @@ def handle_await_input(token, chat_id, user_id, waiting, text, message=None):
         set_await(user_id, "add_account_code", "请发送 Telegram 验证码：")
         return
     if waiting == "add_account_code":
+        if text.casefold() in {"重发", "重新发送"}:
+            try:
+                result = manage_profile({"action": "resend"})
+            except (ValueError, TelegramError) as exc:
+                notice(token, chat_id, f"重新请求失败：{esc(exc)}")
+            else:
+                notice(token, chat_id, esc(result) + "\n请发送最新收到的验证码：")
+            set_await(user_id, "add_account_code", "请发送 Telegram 验证码，或发送“重发”获取新验证码：")
+            return
         try:
             result = manage_profile({"action": "verify", "code": text.strip()})
         except (ValueError, TelegramError) as exc:
             notice(token, chat_id, f"验证失败：{esc(exc)}", back_menu())
+            if "验证码" in str(exc):
+                set_await(user_id, "add_account_code", "请重新输入验证码，或发送“重发”获取新验证码：")
             return
         if "两步验证" in result:
             notice(token, chat_id, esc(result))
