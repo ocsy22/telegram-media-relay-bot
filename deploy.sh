@@ -39,7 +39,8 @@ fi
 
 install -d -m 0755 /opt/telegram-media-relay-bot
 python3 -m venv /opt/telegram-media-relay-bot/venv
-/opt/telegram-media-relay-bot/venv/bin/python -m pip install --disable-pip-version-check 'Telethon==1.43.0'
+/opt/telegram-media-relay-bot/venv/bin/python -m pip install --disable-pip-version-check \
+  'Telethon==1.43.0' 'phonenumberslite==9.0.46'
 install -m 0644 "$work/bot.py" /opt/telegram-media-relay-bot/bot.py
 account=/etc/telegram-media-relay-bot/telegram-account.json
 if [[ ! -e "$account" ]]; then
