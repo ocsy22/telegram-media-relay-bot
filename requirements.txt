@@ -1,2 +1,4 @@
 Telethon==1.43.0
 phonenumberslite==9.0.46
+PySocks==1.7.1
+python-telegram-bot[socks]==22.8

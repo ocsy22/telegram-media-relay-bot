@@ -1,628 +1,512 @@
 #!/usr/bin/env python3
-"""Telegram bot interface for the media relay service."""
+"""Async Telegram interface for the media relay core."""
+
+import asyncio
 import html
-import getpass
-import json
+import logging
 import os
 import re
 import sys
-import threading
-import time
+from urllib.parse import unquote, urlsplit
+
 import relay_core as core
-from relay_core import (
-    PROGRESS,
-    STATE,
-    TOKEN,
-    TelegramError,
-    account_file,
-    api,
-    attach_profile,
-    config,
-    control,
-    database,
-    init,
-    log,
-    manage_profile,
-    profile_choices,
-)
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, Update
+from telegram.error import TelegramError
+from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
+                          CommandHandler, ContextTypes, MessageHandler, filters)
 
-BUILD = "2.0.0"
-SESSIONS = {}
+BUILD = "3.0.0"
 FLOW_TTL = 300
-
-# Telegram Bot 交互层：内联键盘 + 对话状态
-# ---------------------------------------------------------------------------
-
-HELP = """<b>Telegram 频道媒体组转发 Bot</b>
-
-把源频道的媒体组转发到一个或多个目标频道（最多 20 个）。
-支持 Bot API 与 Telegram 个人账号，无需 Web 后台。
-
-<b>使用步骤</b>
-1. <b>账号管理</b> → 添加 Bot（BotFather 获取 Token）或 Telegram 账号
-2. <b>转发设置</b> → 选择连接，填写来源频道、目标频道和转发方式
-3. <b>实时转发</b> 监听源频道新消息；<b>历史迁移</b> 复制指定 ID 区间
-
-频道用 <code>@用户名</code> 或 <code>-100...</code> 数字 ID。
-Bot 需加入源频道；目标频道需给 Bot 发帖权限。
-
-命令：/start /settings /status /logs /stop /help"""
+logger = logging.getLogger("relay.bot")
 
 
-def admin_ids():
-    return {int(x) for x in re.split(r"[,\s]+", os.getenv("ADMIN_IDS", "").strip()) if x.isdigit()}
+def button(text, data):
+    return InlineKeyboardButton(text, callback_data=data)
 
 
-def allowed(user_id):
-    return user_id in admin_ids()
+def main_keyboard():
+    return InlineKeyboardMarkup([
+        [button("📋 转发设置", "main:settings")],
+        [button("👥 账号管理", "main:accounts"), button("▶️ 实时转发", "task:live")],
+        [button("🕘 历史迁移", "task:history"), button("📊 运行状态", "main:status")],
+        [button("📜 运行日志", "main:logs"), button("❓ 使用帮助", "main:help")],
+    ])
 
 
-def session(user_id):
-    item = SESSIONS.setdefault(user_id, {"fields": {}, "await": "", "expires": 0, "confirm": None})
-    if item["await"] and item["expires"] < time.monotonic():
-        item["await"] = ""
-        item["fields"].pop("_await", None)
-    return item
+def back_keyboard(target="main:home"):
+    return InlineKeyboardMarkup([[button("⬅️ 返回", target)]])
 
 
-def reset_session(user_id):
-    SESSIONS.pop(user_id, None)
-
-
-def set_await(user_id, name, prompt):
-    item = session(user_id)
-    item["await"] = name
-    item["expires"] = time.monotonic() + FLOW_TTL
-    item["fields"]["_await"] = name
-    return prompt
-
-
-def clear_await(user_id):
-    item = session(user_id)
-    item["await"] = ""
-    item["fields"].pop("_await", None)
-
-
-def esc(value):
+def escaped(value):
     return html.escape(str(value), quote=True)
 
 
-def kb(rows):
-    return {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in rows]}
+def configured_admins():
+    values = {int(x) for x in re.split(r"[,\s]+", os.getenv("ADMIN_IDS", "").strip()) if x.isdigit()}
+    with core.database() as conn:
+        values.update(row[0] for row in conn.execute("SELECT user_id FROM admins"))
+    return values
 
 
-def edit_or_send(token, user_id, text, keyboard, message_id=None):
-    try:
-        if message_id:
-            return api(token, "editMessageText", chat_id=user_id, message_id=message_id, text=text,
-                       parse_mode="HTML", disable_web_page_preview=True, reply_markup=keyboard)
-        return api(token, "sendMessage", chat_id=user_id, text=text, parse_mode="HTML",
-                   disable_web_page_preview=True, reply_markup=keyboard)
-    except TelegramError as exc:
-        if exc.code == 400 and "message is not modified" in str(exc.detail).lower():
-            return None
-        raise
+async def authorize(update: Update, bootstrap=False):
+    user = update.effective_user
+    if not user:
+        return False
+    ids = await asyncio.to_thread(configured_admins)
+    if not ids and bootstrap:
+        def add_first_admin():
+            with core.database() as conn:
+                conn.execute("INSERT OR IGNORE INTO admins(user_id) VALUES (?)", (user.id,))
+        await asyncio.to_thread(add_first_admin)
+        return True
+    if user.id in ids:
+        return True
+    message = update.effective_message
+    if message:
+        await message.reply_text("未授权访问。请联系 Bot 管理员。")
+    return False
 
 
-def notice(token, user_id, text, keyboard=None, message_id=None):
-    try:
-        if message_id:
-            edit_or_send(token, user_id, text, keyboard or {"inline_keyboard": []}, message_id)
-        else:
-            api(token, "sendMessage", chat_id=user_id, text=text, parse_mode="HTML",
-                disable_web_page_preview=True, reply_markup=keyboard or {"inline_keyboard": []})
-    except TelegramError as exc:
-        log(f"回复失败 · {exc}")
-
-
-def main_menu():
-    return kb([[("📋 转发设置", "menu:settings")],
-               [("👥 账号管理", "menu:accounts"), ("▶️ 实时转发", "menu:live")],
-               [("🕘 历史迁移", "menu:history"), ("📊 运行状态", "menu:status")],
-               [("📜 运行日志", "menu:logs"), ("❓ 使用帮助", "menu:help")]])
-
-
-def configure_bot_menu(token):
-    commands = [
-        {"command": "start", "description": "打开主菜单"},
-        {"command": "settings", "description": "转发设置"},
-        {"command": "status", "description": "查看运行状态"},
-        {"command": "logs", "description": "查看运行日志"},
-        {"command": "stop", "description": "停止当前任务"},
-        {"command": "cancel", "description": "取消当前输入"},
-        {"command": "help", "description": "使用帮助"},
-    ]
-    try:
-        api(token, "setMyCommands", commands=commands)
-        api(token, "setChatMenuButton", menu_button={"type": "commands"})
-        log("Bot 命令菜单已更新")
-    except TelegramError as exc:
-        log(f"Bot 菜单设置失败 · {exc}")
-
-
-def back_menu():
-    return kb([[("⬅️ 返回主菜单", "menu:home")]])
-
-
-def render_home():
-    return f"<b>主菜单</b>\n当前状态：{esc(STATE['status'])} · {esc(STATE['identity'] or '未验证')}\n\n请选择操作："
-
-
-def render_settings(user_id):
-    item = session(user_id)
-    settings = config()
-    fields = {**settings, **{k: v for k, v in item["fields"].items() if not k.startswith("_")}}
-    profile = str(fields.get("profile", ""))
-    with database() as conn:
-        row = conn.execute("SELECT name, backend FROM profiles WHERE id=?",
-                           (int(profile),)).fetchone() if profile.isdigit() else None
-    name = row[0] if row else ("原有终端账号" if profile == "legacy" else "未选择")
-    backend = row[1] if row else ("account" if profile == "legacy" else "")
-    source = fields.get("source", "")
-    targets = fields.get("targets", [])
-    mode = "无引用复制" if fields.get("mode", "copy") == "copy" else "带引用转发"
-    caption = "是" if fields.get("remove_caption") else "否"
-    text = (f"<b>转发设置</b>\n"
-            f"连接：{esc(name)}{' · Bot' if backend == 'bot' else ' · 账号' if backend == 'account' else ''}\n"
-            f"来源频道：{esc(source or '未设置')}\n"
-            f"目标频道：{esc(', '.join(targets) if targets else '未设置')}\n"
-            f"转发方式：{esc(mode)}\n"
-            f"清除媒体说明：{caption}")
-    return text, kb([[("🔗 选择连接", "set:profile"), ("📡 设置来源", "set:source")],
-                     [("🎯 设置目标", "set:targets"), ("🔀 切换方式", "set:mode")],
-                     [("🧹 清除说明：开/关", "set:caption")],
-                     [("✅ 保存配置", "set:save"), ("🔍 测试连接", "set:test")],
-                     [("▶️ 开始实时转发", "set:live"), ("🕘 历史迁移", "set:history")],
-                     [("⬅️ 返回主菜单", "menu:home")]])
-
-
-def render_accounts():
-    with database() as conn:
-        rows = conn.execute("SELECT id, name, backend FROM profiles ORDER BY id").fetchall()
-    lines = ["<b>账号管理</b>"]
-    if rows:
-        for pid, name, backend in rows:
-            lines.append(f"• {esc(name)} · {'Bot' if backend == 'bot' else 'Telegram 账号'} (ID {pid})")
-    else:
-        lines.append("暂无已配置的连接。")
-    if account_file().is_file() and account_file().stat().st_size:
-        lines.append("• 原有终端账号")
-    lines.append("\nBot：BotFather 获取 Token，添加后自动验证。\nTelegram 账号：需先在 my.telegram.org/apps 获取 API ID 与 API Hash。")
-    buttons = [[("➕ 添加 Bot", "acct:add_bot")], [("👤 添加 Telegram 账号", "acct:add_account")]]
-    if rows:
-        buttons.append([("🗑 删除连接", "acct:delete_list")])
-    buttons.append([("⬅️ 返回主菜单", "menu:home")])
-    return "\n".join(lines), kb(buttons)
-
-
-def render_status():
-    progress = PROGRESS
-    total = f"/{progress['total']}" if progress.get("total") else ""
-    return (f"<b>运行状态</b>\n状态：{esc(STATE['status'])}\n"
-            f"身份：{esc(STATE['identity'] or '未验证')}\n"
-            f"已处理：{progress['processed']}{total} 条 · 已发送：{progress['sent']} 条"), \
-        kb([[("🔄 刷新", "menu:status")], [("⏹ 停止任务", "set:stop")], [("⬅️ 返回主菜单", "menu:home")]])
-
-
-def render_logs():
-    with database() as conn:
-        rows = conn.execute("SELECT at, detail FROM events ORDER BY id DESC LIMIT 30").fetchall()
-    lines = ["<b>最近 30 条日志</b>"]
-    lines.extend(f"<code>{esc(at)}</code> {esc(detail)}" for at, detail in rows) if rows else ["暂无运行记录。"]
-    return "\n".join(lines), back_menu()
-
-
-def render_profiles_picker(prefix):
-    rows = profile_choices()
-    buttons = [[(f"{name} · {'Bot' if backend == 'bot' else '账号'}", f"{prefix}:{pid}")]
-               for pid, name, backend in rows]
-    if account_file().is_file() and account_file().stat().st_size:
-        buttons.append([("原有终端账号", f"{prefix}:legacy")])
-    buttons.append([("⬅️ 返回", "menu:settings")])
-    return kb(buttons)
-
-
-def confirm_text(action, summary):
-    return f"⚠️ 确认操作：{summary}\n\n该操作会立即执行，确认吗？", \
-        kb([[("✅ 确认执行", f"confirm:{action}"), ("❌ 取消", "menu:home")]])
-
-
-# --- 更新分发 ---
-
-def handle_update(token, update):
-    if "callback_query" in update:
-        handle_callback(token, update["callback_query"])
-    elif "message" in update:
-        handle_message(token, update["message"])
-
-
-def handle_message(token, message):
-    user = message.get("from") or {}
-    user_id = user.get("id", 0)
-    chat_id = message.get("chat", {}).get("id", 0)
-    text = (message.get("text") or "").strip()
-    if not text:
-        return
-    if not allowed(user_id):
-        if text.startswith("/start") and not admin_ids():
-            # 首次启动且未配置 ADMIN_IDS：当前用户自动成为管理员
-            os.environ["ADMIN_IDS"] = str(user_id)
-            notice(token, chat_id, f"已自动将你（<code>{user_id}</code>）设为管理员。\n发送 /start 查看菜单。")
-            log(f"自动设置管理员 {user_id}")
-        else:
-            notice(token, chat_id, "未授权访问。请把本账号 ID 加入服务配置的 ADMIN_IDS。")
-        return
-    if text.startswith("/"):
-        command = text.split()[0].split("@")[0].lower()
-        if command == "/start":
-            clear_await(user_id)
-            notice(token, chat_id, render_home(), main_menu())
-            return
-        if command == "/help":
-            notice(token, chat_id, HELP, main_menu())
-            return
-        if command == "/settings":
-            clear_await(user_id)
-            text_out, keyboard = render_settings(user_id)
-            notice(token, chat_id, text_out, keyboard)
-            return
-        if command == "/status":
-            text_out, keyboard = render_status()
-            notice(token, chat_id, text_out, keyboard)
-            return
-        if command == "/logs":
-            text_out, keyboard = render_logs()
-            notice(token, chat_id, text_out, keyboard)
-            return
-        if command == "/stop":
-            notice(token, chat_id, esc(control({"action": "stop"})), main_menu())
-            return
-        if command == "/cancel":
-            clear_await(user_id)
-            notice(token, chat_id, "已取消当前输入。", main_menu())
-            return
-        notice(token, chat_id, "未知命令，发送 /start 查看菜单。")
-        return
-    # 文本输入：根据对话状态处理
-    item = session(user_id)
-    waiting = item["await"]
-    if waiting:
-        handle_await_input(token, chat_id, user_id, waiting, text, message)
-    else:
-        notice(token, chat_id, "请先选择菜单操作，或发送 /start。")
-
-
-def handle_await_input(token, chat_id, user_id, waiting, text, message=None):
-    item = session(user_id)
-    fields = item["fields"]
-    clear_await(user_id)
-    if waiting == "add_bot_name":
-        fields["name"] = text
-        notice(token, chat_id, set_await(user_id, "add_bot_token", "请发送 Bot Token（发送后请删除该消息）："), back_menu())
-        return
-    if waiting == "add_bot_token":
-        token_value = text.strip()
+async def present(update: Update, text, keyboard=None):
+    query = update.callback_query
+    if query:
+        await query.answer()
         try:
-            result = manage_profile({"action": "add_bot", "name": fields.get("name", ""), "token": token_value})
-        except (ValueError, TelegramError) as exc:
-            notice(token, chat_id, f"添加失败：{esc(exc)}", back_menu())
+            await query.edit_message_text(text, reply_markup=keyboard, parse_mode="HTML",
+                                         disable_web_page_preview=True)
             return
-        message_id = message.get("message_id")
-        if message_id:
+        except TelegramError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            if query.message:
+                await query.message.reply_text(text, reply_markup=keyboard, parse_mode="HTML",
+                                               disable_web_page_preview=True)
+                return
+            raise
+    if update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=keyboard, parse_mode="HTML",
+                                                  disable_web_page_preview=True)
+
+
+async def register_bot_menu(application: Application):
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("start", "打开主菜单"),
+            BotCommand("settings", "转发设置"),
+            BotCommand("status", "查看运行状态"),
+            BotCommand("logs", "查看运行日志"),
+            BotCommand("stop", "停止当前任务"),
+            BotCommand("cancel", "取消当前输入"),
+            BotCommand("help", "使用帮助"),
+        ])
+        await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        await asyncio.to_thread(core.log, "Bot 命令菜单已注册")
+    except Exception as exc:
+        logger.exception("menu registration failed")
+        await asyncio.to_thread(core.log, f"Bot 菜单注册失败 · {type(exc).__name__}: {exc}")
+
+
+def draft_for(context):
+    draft = context.user_data.get("draft")
+    if draft is None:
+        saved = core.config()
+        draft = {
+            "profile": str(saved.get("profile", "")),
+            "source": saved.get("source", ""),
+            "targets": list(saved.get("targets", [])),
+            "mode": saved.get("mode", "copy"),
+            "remove_caption": bool(saved.get("remove_caption", False)),
+        }
+        context.user_data["draft"] = draft
+    return draft
+
+
+def draft_fields(draft, action):
+    return {
+        "action": action,
+        "profile": str(draft.get("profile", "")),
+        "source": str(draft.get("source", "")),
+        "targets": ",".join(draft.get("targets", [])),
+        "mode": draft.get("mode", "copy"),
+        "remove_caption": "on" if draft.get("remove_caption") else "",
+    }
+
+
+async def show_home(update):
+    text = (f"<b>Telegram Media Relay</b> · v{BUILD}\n"
+            f"状态：{escaped(core.STATE['status'])}\n\n请选择操作：")
+    await present(update, text, main_keyboard())
+
+
+def profile_label(draft):
+    selected = str(draft.get("profile", ""))
+    if selected == "legacy":
+        return "原有终端账号"
+    for pid, name, backend in core.profile_choices():
+        if str(pid) == selected:
+            return f"{name} · {'Bot' if backend == 'bot' else '账号'}"
+    return "未选择"
+
+
+def settings_markup():
+    return InlineKeyboardMarkup([
+        [button("🔗 选择连接", "settings:profiles"), button("📡 设置来源", "settings:source")],
+        [button("🎯 设置目标", "settings:targets"), button("🔀 切换方式", "settings:mode")],
+        [button("🧹 清除说明：开/关", "settings:caption")],
+        [button("✅ 保存", "settings:save"), button("🔍 测试", "settings:test")],
+        [button("▶️ 实时转发", "task:live"), button("🕘 历史迁移", "task:history")],
+        [button("⬅️ 主菜单", "main:home")],
+    ])
+
+
+async def show_settings(update, context):
+    draft = draft_for(context)
+    mode = "无引用复制" if draft["mode"] == "copy" else "带引用转发"
+    targets = ", ".join(draft["targets"]) if draft["targets"] else "未设置"
+    text = ("<b>转发设置</b>\n"
+            f"连接：{escaped(profile_label(draft))}\n"
+            f"来源频道：{escaped(draft['source'] or '未设置')}\n"
+            f"目标频道：{escaped(targets)}\n"
+            f"转发方式：{escaped(mode)}\n"
+            f"清除媒体说明：{'是' if draft['remove_caption'] else '否'}")
+    await present(update, text, settings_markup())
+
+
+async def show_profiles(update, context):
+    draft = draft_for(context)
+    rows = [[button(f"{name} · {'Bot' if backend == 'bot' else '账号'}", f"profile:{pid}")]
+            for pid, name, backend in await asyncio.to_thread(core.profile_choices)]
+    if core.account_file().is_file() and core.account_file().stat().st_size:
+        rows.append([button("原有终端账号", "profile:legacy")])
+    rows.append([button("⬅️ 返回设置", "main:settings")])
+    text = "请选择此转发任务使用的连接：" if rows else "还没有账号连接，请先到「账号管理」添加。"
+    await present(update, text, InlineKeyboardMarkup(rows))
+
+
+async def show_accounts(update):
+    profiles = await asyncio.to_thread(core.profile_choices)
+    rows = [[button("➕ 添加 Bot", "account:add_bot")],
+            [button("👤 添加 Telegram 账号", "account:add_user")]]
+    rows.extend([[button(f"🗑 删除：{name}", f"account:delete:{pid}")]
+                 for pid, name, _backend in profiles])
+    rows.append([button("⬅️ 主菜单", "main:home")])
+    await present(update, "<b>账号管理</b>\n选择添加或删除连接：", InlineKeyboardMarkup(rows))
+
+
+async def show_status(update):
+    total = core.PROGRESS.get("total")
+    processed = core.PROGRESS.get("processed", 0)
+    sent = core.PROGRESS.get("sent", 0)
+    await present(update, (f"<b>运行状态</b>\n{escaped(core.STATE['status'])}\n"
+                           f"已处理：{processed}{' / ' + str(total) if total is not None else ''}\n"
+                           f"已发送：{sent}"),
+                  InlineKeyboardMarkup([[button("⏹ 停止任务", "task:stop")],
+                                        [button("⬅️ 主菜单", "main:home")]]))
+
+
+async def show_logs(update):
+    def rows():
+        with core.database() as conn:
+            return conn.execute("SELECT at, detail FROM events ORDER BY id DESC LIMIT 25").fetchall()
+    entries = await asyncio.to_thread(rows)
+    text = "<b>最近运行日志</b>\n" + ("\n".join(
+        f"<code>{escaped(at)}</code> {escaped(detail)}" for at, detail in entries) or "暂无日志。")
+    await present(update, text[:3900], back_keyboard())
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    was_unconfigured = not await asyncio.to_thread(configured_admins)
+    if not await authorize(update, bootstrap=True):
+        return
+    note = "已将你绑定为管理员。\n" if was_unconfigured else ""
+    await present(update, note + f"<b>Telegram Media Relay</b> · v{BUILD}\n请选择操作：", main_keyboard())
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await authorize(update):
+        await show_settings(update, context)
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await authorize(update):
+        await show_status(update)
+
+
+async def logs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await authorize(update):
+        await show_logs(update)
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await authorize(update):
+        await present(update, "<b>使用帮助</b>\n在转发设置中选连接、设置来源和目标，再启动实时转发或历史迁移。\n频道需先把 Bot/个人账号加入来源，并给目标账号发帖权限。", back_keyboard())
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorize(update):
+        return
+    if context.user_data.get("flow", "").startswith("account_"):
+        await asyncio.to_thread(core.manage_profile, {"action": "cancel"})
+    context.user_data.pop("flow", None)
+    context.user_data.pop("account", None)
+    if update.effective_message:
+        await update.effective_message.reply_text("已取消当前输入。", reply_markup=main_keyboard())
+
+
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorize(update):
+        return
+    result = await asyncio.to_thread(core.control, {"action": "stop"})
+    await present(update, escaped(result), main_keyboard())
+
+
+async def resend_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorize(update):
+        return
+    if context.user_data.get("flow") != "account_code":
+        await update.effective_message.reply_text("当前没有等待验证码的登录。")
+        return
+    try:
+        result = await asyncio.to_thread(core.manage_profile, {"action": "resend"})
+    except Exception as exc:
+        await update.effective_message.reply_text(f"重新请求失败：{escaped(exc)}")
+    else:
+        await update.effective_message.reply_text(f"{escaped(result)}\n请使用最新收到的验证码。")
+
+
+async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorize(update):
+        return
+    query = update.callback_query
+    data = query.data or ""
+    if data == "main:home":
+        await show_home(update)
+    elif data == "main:settings":
+        await show_settings(update, context)
+    elif data == "main:accounts":
+        await show_accounts(update)
+    elif data == "main:status":
+        await show_status(update)
+    elif data == "main:logs":
+        await show_logs(update)
+    elif data == "main:help":
+        await help_command(update, context)
+    elif data == "settings:profiles":
+        await show_profiles(update, context)
+    elif data.startswith("profile:"):
+        draft_for(context)["profile"] = data.split(":", 1)[1]
+        await show_settings(update, context)
+    elif data == "settings:source":
+        context.user_data["flow"] = "set_source"
+        await present(update, "发送来源频道 @用户名 或 -100... 数字 ID：", back_keyboard("main:settings"))
+    elif data == "settings:targets":
+        context.user_data["flow"] = "set_targets"
+        await present(update, "发送目标频道，多个频道用逗号分隔（最多 20 个）：", back_keyboard("main:settings"))
+    elif data == "settings:mode":
+        draft = draft_for(context)
+        draft["mode"] = "forward" if draft["mode"] == "copy" else "copy"
+        await show_settings(update, context)
+    elif data == "settings:caption":
+        draft = draft_for(context)
+        draft["remove_caption"] = not draft["remove_caption"]
+        await show_settings(update, context)
+    elif data in {"settings:save", "settings:test"}:
+        action = "save" if data.endswith("save") else "test"
+        try:
+            result = await asyncio.to_thread(core.control, draft_fields(draft_for(context), action))
+        except Exception as exc:
+            result = f"操作失败：{exc}"
+        await present(update, escaped(result), settings_markup())
+    elif data == "task:live":
+        await present(update, "⚠️ 确认开始实时转发？", InlineKeyboardMarkup([
+            [button("✅ 确认", "task:confirm_live"), button("取消", "main:home")]]))
+    elif data == "task:confirm_live":
+        await run_control(update, context, "live")
+    elif data == "task:history":
+        context.user_data["flow"] = "history_start"
+        await present(update, "发送历史迁移起始消息 ID：", back_keyboard("main:home"))
+    elif data == "task:confirm_history":
+        history = context.user_data.get("history", {})
+        fields = draft_fields(draft_for(context), "history")
+        fields.update(start=history.get("start", ""), end=history.get("end", ""))
+        await run_control(update, context, "history", fields)
+    elif data == "task:stop":
+        result = await asyncio.to_thread(core.control, {"action": "stop"})
+        await present(update, escaped(result), main_keyboard())
+    elif data == "account:add_bot":
+        context.user_data.update(flow="add_bot_name", account={})
+        await present(update, "发送这个 Bot 连接的备注名称：", back_keyboard("main:accounts"))
+    elif data == "account:add_user":
+        context.user_data.update(flow="account_name", account={})
+        await present(update, "发送 Telegram 个人账号连接的备注名称：", back_keyboard("main:accounts"))
+    elif data.startswith("account:delete:"):
+        profile_id = data.rsplit(":", 1)[1]
+        try:
+            result = await asyncio.to_thread(core.manage_profile, {"action": "delete", "profile": profile_id})
+        except Exception as exc:
+            result = f"删除失败：{exc}"
+        await present(update, escaped(result), back_keyboard("main:accounts"))
+    else:
+        await present(update, "无法识别此操作，请重新打开主菜单。", main_keyboard())
+
+
+async def run_control(update, context, action, fields=None):
+    values = fields or draft_fields(draft_for(context), action)
+    try:
+        result = await asyncio.to_thread(core.control, values)
+    except Exception as exc:
+        result = f"启动失败：{exc}"
+    await present(update, escaped(result), main_keyboard())
+
+
+async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorize(update):
+        return
+    message = update.effective_message
+    text = (message.text or "").strip()
+    flow = context.user_data.get("flow")
+    if not flow:
+        await message.reply_text("请发送 /start 打开菜单。", reply_markup=main_keyboard())
+        return
+    if flow == "set_source":
+        draft_for(context)["source"] = text
+        context.user_data.pop("flow", None)
+        await show_settings(update, context)
+    elif flow == "set_targets":
+        draft_for(context)["targets"] = list(dict.fromkeys(x for x in re.split(r"[,，\s]+", text) if x))
+        context.user_data.pop("flow", None)
+        await show_settings(update, context)
+    elif flow == "add_bot_name":
+        context.user_data["account"]["name"] = text
+        context.user_data["flow"] = "add_bot_token"
+        await message.reply_text("发送 Bot Token；保存后请撤回你发出的 Token 消息。", reply_markup=back_keyboard("main:accounts"))
+    elif flow == "add_bot_token":
+        account = context.user_data["account"]
+        try:
+            result = await asyncio.to_thread(core.manage_profile, {"action": "add_bot", "name": account["name"], "token": text})
+        except Exception as exc:
+            await message.reply_text(f"添加失败：{escaped(exc)}")
+        else:
+            context.user_data.pop("flow", None)
+            context.user_data.pop("account", None)
             try:
-                api(token, "deleteMessage", chat_id=chat_id, message_id=message_id)
+                await message.delete()
             except TelegramError:
                 pass
-        notice(token, chat_id, esc(result), back_menu())
-        return
-    if waiting == "add_account_name":
-        fields["name"] = text
-        notice(token, chat_id, set_await(user_id, "add_account_id", "请发送 API ID（数字）："), back_menu())
-        return
-    if waiting == "add_account_id":
-        fields["api_id"] = text.strip()
-        notice(token, chat_id, set_await(user_id, "add_account_hash", "请发送 API Hash（32 位十六进制）："), back_menu())
-        return
-    if waiting == "add_account_hash":
-        fields["api_hash"] = text.strip()
-        notice(token, chat_id, set_await(
-            user_id, "add_account_phone",
-        "请发送完整手机号。加拿大号码可发 10 位本地号或 +1 开头号码；加拿大和美国共用 +1，系统会按区号识别并显示识别地区。"
-        ), back_menu())
-        return
-    if waiting == "add_account_phone":
-        fields["phone"] = text.strip()
-        try:
-            result = manage_profile({"action": "request", "name": fields.get("name", ""),
-                                     "api_id": fields.get("api_id", ""), "api_hash": fields.get("api_hash", ""),
-                                     "phone": fields.get("phone", "")})
-        except (ValueError, TelegramError) as exc:
-            notice(token, chat_id, f"请求失败：{esc(exc)}", back_menu())
-            return
-        notice(token, chat_id, esc(result) + "\n请发送收到的验证码：")
-        set_await(user_id, "add_account_code", "请发送 Telegram 验证码：")
-        return
-    if waiting == "add_account_code":
-        if text.casefold() in {"重发", "重新发送"}:
+            await message.reply_text(escaped(result), reply_markup=back_keyboard("main:accounts"))
+    elif flow in {"account_name", "account_id", "account_hash", "account_phone"}:
+        account = context.user_data.setdefault("account", {})
+        if flow == "account_name":
+            account["name"] = text
+            context.user_data["flow"] = "account_id"
+            prompt = "发送 Telegram API ID："
+        elif flow == "account_id":
+            account["api_id"] = text
+            context.user_data["flow"] = "account_hash"
+            prompt = "发送 Telegram API Hash："
+        elif flow == "account_hash":
+            account["api_hash"] = text
+            context.user_data["flow"] = "account_phone"
+            prompt = "发送完整手机号；加拿大可输入 10 位本地号码或 +1 完整号码："
+        else:
+            account["phone"] = text
             try:
-                result = manage_profile({"action": "resend"})
-            except (ValueError, TelegramError) as exc:
-                notice(token, chat_id, f"重新请求失败：{esc(exc)}")
-            else:
-                notice(token, chat_id, esc(result) + "\n请发送最新收到的验证码：")
-            set_await(user_id, "add_account_code", "请发送 Telegram 验证码，或发送“重发”获取新验证码：")
+                result = await asyncio.to_thread(core.manage_profile, {
+                    "action": "request", "name": account["name"], "api_id": account["api_id"],
+                    "api_hash": account["api_hash"], "phone": text})
+            except Exception as exc:
+                await message.reply_text(f"验证码请求失败：{escaped(exc)}")
+                return
+            context.user_data["flow"] = "account_code"
+            prompt = escaped(result) + "\n发送最新收到的验证码；过期时发“重发”。"
+        await message.reply_text(prompt, reply_markup=back_keyboard("main:accounts"))
+    elif flow == "account_code":
+        if text in {"重发", "重新发送"}:
+            await resend_code(update, context)
             return
         try:
-            result = manage_profile({"action": "verify", "code": text.strip()})
-        except (ValueError, TelegramError) as exc:
-            notice(token, chat_id, f"验证失败：{esc(exc)}", back_menu())
-            if "验证码" in str(exc):
-                set_await(user_id, "add_account_code", "请重新输入验证码，或发送“重发”获取新验证码：")
+            result = await asyncio.to_thread(core.manage_profile, {"action": "verify", "code": text})
+        except Exception as exc:
+            await message.reply_text(f"验证码验证失败：{escaped(exc)}\n可重新输入，或发送“重发”。")
             return
         if "两步验证" in result:
-            notice(token, chat_id, esc(result))
-            set_await(user_id, "add_account_password", "请发送两步验证密码：")
+            context.user_data["flow"] = "account_password"
+            await message.reply_text(escaped(result) + "\n发送两步验证密码：")
         else:
-            notice(token, chat_id, esc(result), back_menu())
-        return
-    if waiting == "add_account_password":
+            context.user_data.pop("flow", None)
+            context.user_data.pop("account", None)
+            await message.reply_text(escaped(result), reply_markup=back_keyboard("main:accounts"))
+    elif flow == "account_password":
         try:
-            result = manage_profile({"action": "password", "password": text})
-        except (ValueError, TelegramError) as exc:
-            notice(token, chat_id, f"登录失败：{esc(exc)}", back_menu())
+            result = await asyncio.to_thread(core.manage_profile, {"action": "password", "password": text})
+        except Exception as exc:
+            await message.reply_text(f"登录失败：{escaped(exc)}")
+        else:
+            context.user_data.pop("flow", None)
+            context.user_data.pop("account", None)
+            await message.reply_text(escaped(result), reply_markup=back_keyboard("main:accounts"))
+    elif flow == "history_start":
+        if not text.isdigit():
+            await message.reply_text("请输入数字消息 ID：")
             return
-        notice(token, chat_id, esc(result), back_menu())
-        return
-    if waiting == "set_source":
-        fields["source"] = text.strip()
-        text_out, keyboard = render_settings(user_id)
-        notice(token, chat_id, text_out, keyboard)
-        return
-    if waiting == "set_targets":
-        fields["targets"] = list(dict.fromkeys(re.split(r"[,，\s]+", text.strip())))
-        text_out, keyboard = render_settings(user_id)
-        notice(token, chat_id, text_out, keyboard)
-        return
-    if waiting == "history_start":
-        fields["start"] = text.strip()
-        notice(token, chat_id, set_await(user_id, "history_end", "请发送结束消息 ID（留空发送 - 表示自动扫描）："))
-        return
-    if waiting == "history_end":
-        fields["end"] = "" if text.strip() in {"-", "空", ""} else text.strip()
-        try:
-            fields_to_settings(fields)
-            start = int(fields["start"])
-            end = int(fields["end"]) if fields["end"] else None
-            if not 1 <= start <= 2147483647 or (end is not None and not start <= end <= 2147483647):
-                raise ValueError("请输入有效的起止消息 ID。")
-        except (ValueError, TelegramError) as exc:
-            notice(token, chat_id, f"参数无效：{esc(exc)}", back_menu())
-            return
-        text_out, keyboard = confirm_text("history", f"开始历史迁移 {start} → {end or '自动扫描'}")
-        notice(token, chat_id, text_out, keyboard)
-        return
-    notice(token, chat_id, "未知输入，请发送 /start。", main_menu())
+        context.user_data["history"] = {"start": text, "end": ""}
+        context.user_data["flow"] = "history_end"
+        await message.reply_text("发送结束消息 ID；要自动扫描请发 -：")
+    elif flow == "history_end":
+        history = context.user_data.setdefault("history", {})
+        history["end"] = "" if text == "-" else text
+        context.user_data.pop("flow", None)
+        await message.reply_text("⚠️ 确认执行历史迁移？", reply_markup=InlineKeyboardMarkup([
+            [button("✅ 确认", "task:confirm_history"), button("取消", "main:home")]]))
 
 
-def handle_callback(token, callback):
-    user = callback.get("from") or {}
-    user_id = user.get("id", 0)
-    chat_id = (callback.get("message") or {}).get("chat", {}).get("id", user_id)
-    message_id = (callback.get("message") or {}).get("message_id")
-    data = callback.get("data", "")
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    exc = context.error
+    logger.exception("unhandled telegram update error", exc_info=exc)
     try:
-        api(token, "answerCallbackQuery", callback_query_id=callback["id"])
-    except TelegramError:
-        pass
-    if not allowed(user_id):
-        notice(token, chat_id, "未授权访问。", message_id=message_id)
-        return
-    item = session(user_id)
-    fields = item["fields"]
-    try:
-        if data == "menu:home":
-            clear_await(user_id)
-            notice(token, chat_id, render_home(), main_menu(), message_id)
-            return
-        if data == "menu:help":
-            notice(token, chat_id, HELP, main_menu(), message_id)
-            return
-        if data == "menu:settings":
-            clear_await(user_id)
-            text_out, keyboard = render_settings(user_id)
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "menu:accounts":
-            text_out, keyboard = render_accounts()
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "menu:live":
-            text_out, keyboard = confirm_text("live", "开始实时转发")
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "menu:history":
-            fields["start"] = ""
-            fields["end"] = ""
-            notice(token, chat_id, set_await(user_id, "history_start", "请发送起始消息 ID："), back_menu(), message_id)
-            return
-        if data == "menu:status":
-            text_out, keyboard = render_status()
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "menu:logs":
-            text_out, keyboard = render_logs()
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "set:profile":
-            notice(token, chat_id, "请选择要使用的连接：", render_profiles_picker("pick"), message_id)
-            return
-        if data.startswith("pick:"):
-            value = data.split(":", 1)[1]
-            fields["profile"] = value
-            clear_await(user_id)
-            text_out, keyboard = render_settings(user_id)
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "set:source":
-            notice(token, chat_id, set_await(user_id, "set_source",
-                                               "请发送来源频道 @用户名 或 -100... 数字 ID："), back_menu(), message_id)
-            return
-        if data == "set:targets":
-            notice(token, chat_id, set_await(user_id, "set_targets",
-                                               "请发送目标频道，多个用逗号分隔（最多 20 个）："), back_menu(), message_id)
-            return
-        if data == "set:mode":
-            fields["mode"] = "forward" if fields.get("mode", config().get("mode", "copy")) == "copy" else "copy"
-            text_out, keyboard = render_settings(user_id)
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "set:caption":
-            fields["remove_caption"] = not fields.get("remove_caption", config().get("remove_caption", False))
-            text_out, keyboard = render_settings(user_id)
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "set:save":
-            try:
-                result = control({**fields, "action": "save"})
-            except (ValueError, TelegramError) as exc:
-                result = f"保存失败：{exc}"
-            notice(token, chat_id, esc(result), main_menu(), message_id)
-            return
-        if data == "set:test":
-            try:
-                result = control({**fields, "action": "test"})
-            except (ValueError, TelegramError) as exc:
-                result = f"测试失败：{exc}"
-            notice(token, chat_id, esc(result), main_menu(), message_id)
-            return
-        if data == "set:live":
-            text_out, keyboard = confirm_text("live", "开始实时转发")
-            notice(token, chat_id, text_out, keyboard, message_id)
-            return
-        if data == "set:history":
-            fields["start"] = ""
-            fields["end"] = ""
-            notice(token, chat_id, set_await(user_id, "history_start", "请发送起始消息 ID："), back_menu(), message_id)
-            return
-        if data == "set:stop":
-            notice(token, chat_id, esc(control({"action": "stop"})), main_menu(), message_id)
-            return
-        if data == "confirm:live":
-            try:
-                result = control({**fields, "action": "live"})
-            except (ValueError, TelegramError) as exc:
-                result = f"启动失败：{exc}"
-            notice(token, chat_id, esc(result), main_menu(), message_id)
-            return
-        if data == "confirm:history":
-            try:
-                result = control({**fields, "action": "history", "start": fields.get("start", ""),
-                                  "end": fields.get("end", "")})
-            except (ValueError, TelegramError) as exc:
-                result = f"启动失败：{exc}"
-            notice(token, chat_id, esc(result), main_menu(), message_id)
-            return
-        if data == "acct:add_bot":
-            fields.clear()
-            notice(token, chat_id, set_await(user_id, "add_bot_name", "请发送 Bot 备注名称（如：主力 Bot）："),
-                   back_menu(), message_id)
-            return
-        if data == "acct:add_account":
-            fields.clear()
-            notice(token, chat_id, set_await(user_id, "add_account_name", "请发送账号备注名称："),
-                   back_menu(), message_id)
-            return
-        if data == "acct:delete_list":
-            rows = profile_choices()
-            buttons = [[(f"🗑 {name} · {'Bot' if backend == 'bot' else '账号'}", f"acct:delete:{pid}")]
-                       for pid, name, backend in rows]
-            buttons.append([("⬅️ 返回", "menu:accounts")])
-            notice(token, chat_id, "请选择要删除的连接：", kb(buttons), message_id)
-            return
-        if data.startswith("acct:delete:"):
-            pid = data.split(":")[-1]
-            try:
-                result = manage_profile({"action": "delete", "profile": pid})
-            except (ValueError, TelegramError) as exc:
-                result = f"删除失败：{exc}"
-            notice(token, chat_id, esc(result), back_menu(), message_id)
-            return
-        notice(token, chat_id, "未知操作。", main_menu(), message_id)
-    except TelegramError as exc:
-        log(f"交互处理失败 · {exc}")
-        notice(token, chat_id, f"操作失败：{esc(exc)}", main_menu())
+        await asyncio.to_thread(core.log, f"Bot 更新处理失败 · {type(exc).__name__}: {str(exc)[:180]}")
+    except Exception:
+        logger.exception("failed to persist bot error")
 
 
-# ---------------------------------------------------------------------------
-# 主循环
-# ---------------------------------------------------------------------------
-
-def bot_loop(token, offset):
-    last_error = ""
-    while True:
-        try:
-            updates = api(token, "getUpdates", offset=offset, timeout=25,
-                          allowed_updates=["message", "callback_query"])
-            for update in updates:
-                offset = update["update_id"] + 1
-                try:
-                    handle_update(token, update)
-                except Exception as exc:  # 单条更新失败不影响轮询
-                    log(f"处理更新异常 · {type(exc).__name__}")
-            if last_error:
-                log("Bot 轮询已恢复")
-            last_error = ""
-        except TelegramError as exc:
-            if str(exc) != last_error:
-                log(f"Bot 轮询失败 · {exc}")
-                last_error = str(exc)
-            time.sleep(max(5, exc.delay))
+def build_application(token):
+    builder = (ApplicationBuilder().token(token)
+               .read_timeout(30).write_timeout(30).connect_timeout(20).pool_timeout(20)
+               .get_updates_read_timeout(45).get_updates_write_timeout(20)
+               .get_updates_connect_timeout(20).get_updates_pool_timeout(20)
+               .post_init(register_bot_menu))
+    proxy = os.getenv("TELEGRAM_PROXY", "").strip()
+    if proxy:
+        builder = builder.proxy(proxy).get_updates_proxy(proxy)
+    application = builder.build()
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("settings", settings_command))
+    application.add_handler(CommandHandler("status", status_command))
+    application.add_handler(CommandHandler("logs", logs_command))
+    application.add_handler(CommandHandler("stop", stop_command))
+    application.add_handler(CommandHandler("cancel", cancel_command))
+    application.add_handler(CommandHandler("resend", resend_code))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CallbackQueryHandler(callback))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input))
+    application.add_error_handler(error_handler)
+    return application
 
 
 def main():
-    os.umask(0o077)
-    if sys.argv[1:] == ["--login"]:
-        from telethon import TelegramClient
-        from telethon.sessions import StringSession
-        import asyncio as _asyncio
-
-        async def cli_login():
-            api_id = int(input("Telegram API ID: ").strip())
-            api_hash = getpass.getpass("Telegram API Hash: ").strip()
-            client = TelegramClient(StringSession(), api_id, api_hash)
-            await client.start(code_callback=lambda: getpass.getpass("Telegram 登录验证码: "))
-            user = await client.get_me()
-            if user.bot:
-                raise ValueError("请输入 Telegram 个人账号手机号")
-            path = account_file()
-            temp = path.with_suffix(".tmp")
-            temp.write_text(json.dumps({"id": api_id, "hash": api_hash, "session": client.session.save()}))
-            os.replace(temp, path)
-            await client.disconnect()
-            print("账号已登录，请重启转发服务。")
-
-        _asyncio.run(cli_login())
-        return
-    init()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    core.init()
     token = os.getenv("BOT_TOKEN", "").strip()
-    if not TOKEN.fullmatch(token):
-        print("请在环境变量 BOT_TOKEN 中配置有效的 Bot Token。", file=sys.stderr)
-        sys.exit(1)
-    if not admin_ids():
-        print("未设置 ADMIN_IDS，首次 /start 的 Telegram 用户将自动成为管理员。", file=sys.stderr)
-    configure_bot_menu(token)
-    saved = config()
-    if saved.get("auto_live"):
-        try:
-            saved = attach_profile(saved)
-        except ValueError as exc:
-            STATE["status"] = str(exc)
-        else:
-            STATE["status"] = "正在恢复实时转发"
-            core.WORKER = threading.Thread(target=core.run, args=(saved, "live", None, None), daemon=True)
-            core.WORKER.start()
-    print(f"Telegram Media Relay Bot v{BUILD} 已启动（{STATE['status']}）", flush=True)
-    bot_loop(token, 0)
+    if not core.TOKEN.fullmatch(token):
+        raise SystemExit("BOT_TOKEN 未配置或格式无效。")
+    proxy = os.getenv("TELEGRAM_PROXY", "").strip()
+    if proxy:
+        os.environ.setdefault("HTTPS_PROXY", proxy)
+        os.environ.setdefault("HTTP_PROXY", proxy)
+    logger.info("starting Telegram Media Relay Bot v%s", BUILD)
+    application = build_application(token)
+    application.run_polling(timeout=25, bootstrap_retries=-1,
+                            allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 
 
 if __name__ == "__main__":

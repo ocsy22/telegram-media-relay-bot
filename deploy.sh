@@ -13,10 +13,11 @@ if ! command -v python3 >/dev/null || ! command -v curl >/dev/null ||
 fi
 
 work=$(mktemp -d)
-trap 'rm -f -- "$work/bot.py" "$work/relay_core.py"; rmdir -- "$work"' EXIT
+trap 'rm -f -- "$work/bot.py" "$work/relay_core.py" "$work/requirements.txt"; rmdir -- "$work"' EXIT
 ref=${RELAY_REF:-main}
 curl -fsSL --retry 3 "https://raw.githubusercontent.com/ocsy22/telegram-media-relay-bot/$ref/bot.py" -o "$work/bot.py"
 curl -fsSL --retry 3 "https://raw.githubusercontent.com/ocsy22/telegram-media-relay-bot/$ref/relay_core.py" -o "$work/relay_core.py"
+curl -fsSL --retry 3 "https://raw.githubusercontent.com/ocsy22/telegram-media-relay-bot/$ref/requirements.txt" -o "$work/requirements.txt"
 python3 -c 'import pathlib, sys; [compile(pathlib.Path(name).read_bytes(), name, "exec") for name in sys.argv[1:]]' \
   "$work/bot.py" "$work/relay_core.py"
 
@@ -33,16 +34,21 @@ if [[ ! -f "$config" || "${1:-}" == --configure ]]; then
     echo '管理员 ID 只能包含数字，多个用逗号分隔。' >&2
     exit 1
   fi
+  read -r -p '可选 Telegram 代理 URL（HTTP 或 SOCKS5；直连请留空）: ' telegram_proxy </dev/tty
+  if [[ -n "$telegram_proxy" && ! "$telegram_proxy" =~ ^(https?|socks4|socks5h?)://[^[:space:]]+$ ]]; then
+    echo '代理 URL 格式不正确。' >&2
+    exit 1
+  fi
   tmp_config=$(mktemp /etc/telegram-media-relay-bot/.env.XXXXXX)
-  printf 'BOT_TOKEN=%s\nADMIN_IDS=%s\n' "$bot_token" "$admin_ids" > "$tmp_config"
+  printf 'BOT_TOKEN=%s\nADMIN_IDS=%s\nTELEGRAM_PROXY=%s\n' "$bot_token" "$admin_ids" "$telegram_proxy" > "$tmp_config"
   mv -f -- "$tmp_config" "$config"
-  unset bot_token admin_ids
+  unset bot_token admin_ids telegram_proxy
 fi
 
 install -d -m 0755 /opt/telegram-media-relay-bot
 python3 -m venv /opt/telegram-media-relay-bot/venv
 /opt/telegram-media-relay-bot/venv/bin/python -m pip install --disable-pip-version-check \
-  'Telethon==1.43.0' 'phonenumberslite==9.0.46'
+  -r "$work/requirements.txt"
 install -m 0644 "$work/bot.py" /opt/telegram-media-relay-bot/bot.py
 install -m 0644 "$work/relay_core.py" /opt/telegram-media-relay-bot/relay_core.py
 account=/etc/telegram-media-relay-bot/telegram-account.json

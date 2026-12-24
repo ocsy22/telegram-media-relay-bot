@@ -16,6 +16,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -60,6 +61,9 @@ def init():
             CREATE TABLE IF NOT EXISTS profiles (
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, backend TEXT NOT NULL, credential TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
         """)
         row = conn.execute("SELECT data FROM config WHERE id=1").fetchone()
         if row:
@@ -84,6 +88,25 @@ def log(detail):
 def account_file():
     directory = os.getenv("CREDENTIALS_DIRECTORY", "/etc/telegram-media-relay")
     return Path(directory) / "telegram-account.json"
+
+
+def telethon_proxy():
+    value = os.getenv("TELEGRAM_PROXY", "").strip()
+    if not value:
+        return None
+    import socks
+    parsed = urlsplit(value)
+    kinds = {"socks5": socks.SOCKS5, "socks5h": socks.SOCKS5,
+             "socks4": socks.SOCKS4, "http": socks.HTTP, "https": socks.HTTP}
+    if parsed.scheme not in kinds or not parsed.hostname or not parsed.port:
+        raise ValueError("TELEGRAM_PROXY 必须是带端口的 HTTP、SOCKS4 或 SOCKS5 代理 URL。")
+    result = {"proxy_type": kinds[parsed.scheme], "addr": parsed.hostname,
+              "port": parsed.port, "rdns": parsed.scheme != "socks4"}
+    if parsed.username:
+        result["username"] = unquote(parsed.username)
+    if parsed.password:
+        result["password"] = unquote(parsed.password)
+    return result
 
 
 def config():
@@ -312,6 +335,7 @@ async def account_run(settings, action, start, end):
         raise ValueError("账号尚未登录，请先在「账号管理」中添加 Telegram 账号。")
     account = json.loads(credential)
     client = TelegramClient(StringSession(account["session"]), account["id"], account["hash"],
+                            proxy=telethon_proxy(),
                             flood_sleep_threshold=0, request_retries=1)
     await client.connect()
     try:
@@ -596,6 +620,7 @@ async def telegram_login(action, fields):
         if action != "resend" and action != flow["step"]:
             raise ValueError("请完成当前登录步骤。")
     client = TelegramClient(StringSession(flow["session"]), flow["id"], flow["hash"],
+                            proxy=telethon_proxy(),
                             timeout=20, connection_retries=5, request_retries=5,
                             retry_delay=1, flood_sleep_threshold=0)
     try:
