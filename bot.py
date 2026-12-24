@@ -564,10 +564,11 @@ async def telegram_login(action, fields):
         phone = fields.get("phone", "").strip()
         if not 1 <= len(name) <= 64 or not re.fullmatch(r"[1-9][0-9]{0,9}", raw_id) or int(raw_id) > 2147483647:
             raise ValueError("请填写备注和有效的 API ID。")
-        if not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash) or not re.fullmatch(r"\+[1-9][0-9]{5,14}", phone):
-            raise ValueError("请填写有效的 API Hash 和带国家区号的手机号。")
+        if not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
+            raise ValueError("请填写有效的 API Hash。")
+        phone, phone_region = normalize_login_phone(phone)
         flow = {"name": name, "id": int(raw_id), "hash": api_hash, "phone": phone,
-                "session": "", "expires": time.monotonic() + 300}
+                "phone_region": phone_region, "session": "", "expires": time.monotonic() + 300}
     else:
         flow = LOGIN_FLOW
         if not flow or flow["expires"] < time.monotonic():
@@ -583,7 +584,8 @@ async def telegram_login(action, fields):
             code = await client.send_code_request(flow["phone"])
             flow.update(code_hash=code.phone_code_hash, session=client.session.save(), step="verify")
             LOGIN_FLOW = flow
-            return "已请求验证码，请查看 Telegram 登录消息。"
+            region_name = {"CA": "加拿大", "US": "美国"}.get(flow["phone_region"], flow["phone_region"])
+            return f"已向识别为{region_name}的手机号请求验证码，请查看 Telegram 登录消息。"
         if action == "verify":
             code = fields.get("code", "").strip()
             if not re.fullmatch(r"[0-9]{4,10}", code):
@@ -606,6 +608,26 @@ async def telegram_login(action, fields):
         return "账号已保存，可在转发设置中选择。"
     finally:
         await client.disconnect()
+
+
+def normalize_login_phone(value):
+    """Normalize international numbers and treat local 10-digit input as Canadian."""
+    import phonenumbers
+    from phonenumbers import PhoneNumberFormat
+
+    value = value.strip()
+    if not value:
+        raise ValueError("请输入手机号。")
+    try:
+        # Canadian local numbers are common; when no +country prefix is given,
+        # interpret the input as Canada. E.164 input is resolved from its area code.
+        number = phonenumbers.parse(value, None if value.startswith("+") else "CA")
+    except phonenumbers.NumberParseException:
+        raise ValueError("手机号格式无效。加拿大可输入 10 位本地号码或 +1 开头的完整号码。") from None
+    if not phonenumbers.is_valid_number(number):
+        raise ValueError("手机号无效，请输入完整号码和正确区号。")
+    return (phonenumbers.format_number(number, PhoneNumberFormat.E164),
+            phonenumbers.region_code_for_number(number) or "未知地区")
 
 
 # ---------------------------------------------------------------------------
@@ -886,7 +908,10 @@ def handle_await_input(token, chat_id, user_id, waiting, text, message=None):
         return
     if waiting == "add_account_hash":
         fields["api_hash"] = text.strip()
-        notice(token, chat_id, set_await(user_id, "add_account_phone", "请发送手机号（带国家区号，如 +8613800000000）："), back_menu())
+        notice(token, chat_id, set_await(
+            user_id, "add_account_phone",
+        "请发送完整手机号。加拿大号码可发 10 位本地号或 +1 开头号码；加拿大和美国共用 +1，系统会按区号识别并显示识别地区。"
+        ), back_menu())
         return
     if waiting == "add_account_phone":
         fields["phone"] = text.strip()
