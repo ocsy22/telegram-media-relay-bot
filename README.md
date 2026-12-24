@@ -63,7 +63,7 @@ systemctl restart telegram-media-relay-bot    # 重启服务
 | 📊 运行状态 | 当前状态、身份、已处理/已发送数量；可刷新或停止任务 |
 | 📜 运行日志 | 最近 30 条运行记录 |
 
-Bot 启动时会自动注册 Telegram 菜单按钮和命令。命令：`/start` 主菜单 · `/settings` 转发设置 · `/status` 运行状态 · `/logs` 日志 · `/stop` 停止任务 · `/cancel` 取消当前输入 · `/help` 帮助。
+Bot 启动时会自动注册 Telegram 菜单按钮和命令。命令：`/start` 主菜单 · `/settings` 转发设置 · `/status` 运行状态 · `/logs` 日志 · `/stop` 停止任务 · `/cancel` 取消当前输入 · `/help` 帮助。验证码过期或输错时可重新输入，发送“重发”可获取新验证码；验证时请使用最新一条 Telegram 登录消息中的验证码。
 
 ## 配置步骤
 
