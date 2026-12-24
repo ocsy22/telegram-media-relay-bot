@@ -34,6 +34,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ocsy22/telegram-media-relay-
 bash <(curl -fsSL https://raw.githubusercontent.com/ocsy22/telegram-media-relay-bot/main/deploy.sh) --configure
 ```
 
+### 更新已有部署
+
+在 Ubuntu 的 root 终端重新运行安装脚本，会更新程序、安装所需依赖并重启服务；现有 Token、管理员设置和转发数据会保留：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ocsy22/telegram-media-relay-bot/main/deploy.sh)
+```
+
 常用运维命令：
 
 ```bash
@@ -60,7 +68,7 @@ systemctl restart telegram-media-relay-bot    # 重启服务
 ## 配置步骤
 
 1. 在 [@BotFather](https://t.me/BotFather) 创建 Bot，把它加入**源频道**，并在每个**目标频道**授予发帖权限。每个 Token 只运行一个轮询实例。
-2. Bot 对话中打开「账号管理」→「添加 Bot」，填备注和 Token 保存。想用个人账号转发就选「添加 Telegram 账号」，先在 [my.telegram.org/apps](https://my.telegram.org/apps) 获取 API ID 与 API Hash，再按提示输入手机号、验证码（和两步验证密码）。
+2. Bot 对话中打开「账号管理」→「添加 Bot」，填备注和 Token 保存。想用个人账号转发就选「添加 Telegram 账号」，先在 [my.telegram.org/apps](https://my.telegram.org/apps) 获取 API ID 与 API Hash，再按提示输入手机号、验证码（和两步验证密码）。加拿大和美国共用 `+1` 国家代码；输入完整 `+1` 号码时按区号解析，输入加拿大本地 10 位号码时按加拿大解析。可以输入空格、括号或连字符，程序会规范化后显示识别地区，再提交登录。
 3. 回到「转发设置」选择连接，填写来源频道和目标频道。频道用 `@用户名` 或 `-100...` 数字 ID，多个目标用逗号分隔。点「测试连接」核对权限，再「保存配置」。
 4. 实时转发选好复制/带引用后点「开始实时转发」，随后确认。相册短暂缓冲，按消息 ID 排序后整批提交；实时任务在服务重启后恢复。
 5. 历史迁移先停止实时任务，再点「历史迁移」填写起止消息 ID。历史使用无引用复制，建议选在相册边界外的完整区间；省略结束 ID 时，连续 300 个 ID 没有可复制消息即停止，遇到大段删除请填明确的结束 ID。手动重新运行历史任务会再次复制所选范围。
