@@ -113,15 +113,17 @@ def api(token, method, **params):
             data = json.load(response)
         if data.get("ok"):
             return data["result"]
+        raise TelegramError(method, data.get("error_code", 0), detail=data.get("description", ""))
     except HTTPError as exc:
         delay = 0
         detail = ""
-        if exc.code == 429:
-            try:
-                payload = json.load(exc)
+        try:
+            payload = json.load(exc)
+            detail = payload.get("description", "")
+            if exc.code == 429:
                 delay = int(payload.get("parameters", {}).get("retry_after", 5))
-                detail = payload.get("description", "")
-            except (ValueError, OSError, TypeError):
+        except (ValueError, OSError, TypeError):
+            if exc.code == 429:
                 delay = 5
         raise TelegramError(method, exc.code, delay, detail) from None
     except (URLError, OSError, ValueError):
@@ -549,7 +551,9 @@ def manage_profile(fields):
         except ValueError:
             raise
         except Exception as exc:
-            raise ValueError(f"Telegram 登录失败 · {type(exc).__name__}") from None
+            detail = str(exc).strip()
+            suffix = f"：{detail[:240]}" if detail else ""
+            raise ValueError(f"Telegram 登录失败 · {type(exc).__name__}{suffix}") from None
 
 
 async def telegram_login(action, fields):
@@ -577,7 +581,8 @@ async def telegram_login(action, fields):
         if action != flow["step"]:
             raise ValueError("请完成当前登录步骤。")
     client = TelegramClient(StringSession(flow["session"]), flow["id"], flow["hash"],
-                            timeout=8, connection_retries=0, request_retries=0, flood_sleep_threshold=0)
+                            timeout=20, connection_retries=5, request_retries=5,
+                            retry_delay=1, flood_sleep_threshold=0)
     try:
         await client.connect()
         if action == "request":
@@ -721,6 +726,24 @@ def main_menu():
                [("👥 账号管理", "menu:accounts"), ("▶️ 实时转发", "menu:live")],
                [("🕘 历史迁移", "menu:history"), ("📊 运行状态", "menu:status")],
                [("📜 运行日志", "menu:logs"), ("❓ 使用帮助", "menu:help")]])
+
+
+def configure_bot_menu(token):
+    commands = [
+        {"command": "start", "description": "打开主菜单"},
+        {"command": "settings", "description": "转发设置"},
+        {"command": "status", "description": "查看运行状态"},
+        {"command": "logs", "description": "查看运行日志"},
+        {"command": "stop", "description": "停止当前任务"},
+        {"command": "cancel", "description": "取消当前输入"},
+        {"command": "help", "description": "使用帮助"},
+    ]
+    try:
+        api(token, "setMyCommands", commands=commands)
+        api(token, "setChatMenuButton", menu_button={"type": "commands"})
+        log("Bot 命令菜单已更新")
+    except TelegramError as exc:
+        log(f"Bot 菜单设置失败 · {exc}")
 
 
 def back_menu():
@@ -1182,6 +1205,7 @@ def main():
         sys.exit(1)
     if not admin_ids():
         print("未设置 ADMIN_IDS，首次 /start 的 Telegram 用户将自动成为管理员。", file=sys.stderr)
+    configure_bot_menu(token)
     saved = config()
     if saved.get("auto_live"):
         try:
