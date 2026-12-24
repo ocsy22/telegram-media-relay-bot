@@ -105,7 +105,7 @@ class TelegramError(Exception):
         self.detail = detail
 
 
-def api(token, method, **params):
+def _api_once(token, method, **params):
     req = Request(f"https://api.telegram.org/bot{token}/{method}",
                   data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
     try:
@@ -133,6 +133,22 @@ def api(token, method, **params):
         detail = f"{type(exc).__name__}: {reason}".replace(token, "[redacted]")[:180]
         raise TelegramError(method, detail=detail) from None
     raise TelegramError(method)
+
+
+def api(token, method, **params):
+    # Retry only reads and idempotent menu configuration. Retrying message
+    # sends could duplicate a post if Telegram accepted it but the reply was lost.
+    retryable = {"getUpdates", "getMe", "getWebhookInfo", "getChat", "getChatMember",
+                 "setMyCommands", "setChatMenuButton"}
+    attempts = 3 if method in retryable else 1
+    for attempt in range(attempts):
+        try:
+            return _api_once(token, method, **params)
+        except TelegramError as exc:
+            transient = exc.code == 0 or 500 <= exc.code < 600
+            if not transient or attempt + 1 >= attempts:
+                raise
+            time.sleep(attempt + 1)
 
 
 # ---------------------------------------------------------------------------
