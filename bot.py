@@ -109,7 +109,9 @@ def api(token, method, **params):
     req = Request(f"https://api.telegram.org/bot{token}/{method}",
                   data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
     try:
-        with urlopen(req, timeout=18 if method == "getUpdates" else 12) as response:
+        # getUpdates long-polls for 25 seconds below, so its HTTP deadline must
+        # be longer or an idle bot will disconnect every time it waits.
+        with urlopen(req, timeout=45 if method == "getUpdates" else 30) as response:
             data = json.load(response)
         if data.get("ok"):
             return data["result"]
@@ -126,8 +128,10 @@ def api(token, method, **params):
             if exc.code == 429:
                 delay = 5
         raise TelegramError(method, exc.code, delay, detail) from None
-    except (URLError, OSError, ValueError):
-        raise TelegramError(method) from None
+    except (URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        detail = f"{type(exc).__name__}: {reason}".replace(token, "[redacted]")[:180]
+        raise TelegramError(method, detail=detail) from None
     raise TelegramError(method)
 
 
