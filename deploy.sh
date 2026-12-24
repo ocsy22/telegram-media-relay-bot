@@ -13,10 +13,12 @@ if ! command -v python3 >/dev/null || ! command -v curl >/dev/null ||
 fi
 
 work=$(mktemp -d)
-trap 'rm -f -- "$work/bot.py"; rmdir -- "$work"' EXIT
+trap 'rm -f -- "$work/bot.py" "$work/relay_core.py"; rmdir -- "$work"' EXIT
 ref=${RELAY_REF:-main}
 curl -fsSL --retry 3 "https://raw.githubusercontent.com/ocsy22/telegram-media-relay-bot/$ref/bot.py" -o "$work/bot.py"
-python3 -c 'import pathlib, sys; p=pathlib.Path(sys.argv[1]); compile(p.read_bytes(), str(p), "exec")' "$work/bot.py"
+curl -fsSL --retry 3 "https://raw.githubusercontent.com/ocsy22/telegram-media-relay-bot/$ref/relay_core.py" -o "$work/relay_core.py"
+python3 -c 'import pathlib, sys; [compile(pathlib.Path(name).read_bytes(), name, "exec") for name in sys.argv[1:]]' \
+  "$work/bot.py" "$work/relay_core.py"
 
 install -d -m 0700 /etc/telegram-media-relay-bot
 config=/etc/telegram-media-relay-bot/service.env
@@ -42,6 +44,7 @@ python3 -m venv /opt/telegram-media-relay-bot/venv
 /opt/telegram-media-relay-bot/venv/bin/python -m pip install --disable-pip-version-check \
   'Telethon==1.43.0' 'phonenumberslite==9.0.46'
 install -m 0644 "$work/bot.py" /opt/telegram-media-relay-bot/bot.py
+install -m 0644 "$work/relay_core.py" /opt/telegram-media-relay-bot/relay_core.py
 account=/etc/telegram-media-relay-bot/telegram-account.json
 if [[ ! -e "$account" ]]; then
   install -m 0600 /dev/null "$account"
